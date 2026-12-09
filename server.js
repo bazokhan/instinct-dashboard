@@ -1072,9 +1072,11 @@ const server = http.createServer(async (req, res) => {
     const now = new Date().toISOString();
     if (cmdAction[2] === 'confirm') {
       if (cmd.state !== 'needs_confirmation') return sendJson(res, 409, { error: 'nothing to confirm' });
-      // the click confirms the text that was read, not a row that changed under it
-      if (echo !== null && echo !== cmd.text) {
-        return sendJson(res, 409, { error: 'confirmation does not match the command', text: cmd.text });
+      // the click confirms the text that was read, not a row that changed under it,
+      // so the exact text has to come back: a confirmation carrying none cannot be
+      // checked against anything and is refused too
+      if (echo === null || echo !== cmd.text) {
+        return sendJson(res, 409, { error: 'confirmation must echo the exact command text', text: cmd.text });
       }
       cmd.state = 'received';
     } else {
