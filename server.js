@@ -136,18 +136,27 @@ async function demoGithub() {
   }
 }
 
+// A field from a JSON body has to be a string before it reaches String(): a
+// deeply nested array recurses through Array.prototype.toString, overflows the
+// stack and used to exit the process on a single POST /api/ingest.
+function text(value, max) {
+  if (typeof value === 'string') return value.trim().slice(0, max);
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value).slice(0, max);
+  return '';
+}
+
 // One event from any tool. Only these five fields are read, everything is
 // clipped, and nothing is fetched or followed, so a rogue caller can add a line
 // to a feed but cannot reach the page's markup, its links or its state file.
 function normalizeIngest(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'body must be an object' };
-  const agent = String(body.agent || body.who || '').trim().slice(0, 60);
-  const line = String(body.line || body.text || '').trim().slice(0, 300);
+  const agent = text(body.agent ?? body.who, 60);
+  const line = text(body.line ?? body.text, 300);
   if (!agent) return { error: 'agent is required' };
   if (!line) return { error: 'line is required' };
   const when = Date.parse(body.ts);
   const ts = Number.isFinite(when) ? new Date(when).toISOString() : new Date().toISOString();
-  const wanted = String(body.state || '').toLowerCase();
+  const wanted = text(body.state, 20).toLowerCase();
   const event = {
     ts,
     agent,
@@ -771,15 +780,16 @@ const LINK_HOSTS = String(process.env.DASH_LINK_HOSTS || '')
 
 function safeLink(link) {
   if (!link || typeof link !== 'object') return null;
+  if (typeof link.url !== 'string') return null;
   let url;
   try {
-    url = new URL(String(link.url || ''));
+    url = new URL(link.url);
   } catch {
     return null;
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   if (LINK_HOSTS.length && !LINK_HOSTS.includes(url.hostname.toLowerCase())) return null;
-  return { label: String(link.label || url.hostname).slice(0, 60), url: url.toString() };
+  return { label: text(link.label, 60) || url.hostname.slice(0, 60), url: url.toString() };
 }
 
 function sanitizePayload(payload) {

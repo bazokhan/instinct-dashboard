@@ -168,6 +168,19 @@ test('a CSRF header that is not plain ASCII is a 403, not a crash', async () => 
   assert.ok(await stillAlive(), 'the server must still be answering');
 });
 
+test('a nested array where a string belongs is a 422, not a crash', async () => {
+  // String() on a deeply nested array recurses through Array.prototype.toString
+  // and overflows the stack. One POST /api/ingest was enough to exit the process.
+  const deep = '['.repeat(200000) + ']'.repeat(200000);
+  const res = await fetch(`${BASE}/api/ingest`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${TOKEN}` },
+    body: `{"agent":"probe","line":${deep}}`,
+  });
+  assert.equal(res.status, 422, `expected the field to be refused, got ${res.status}`);
+  assert.ok(await stillAlive(), 'the server must still be answering');
+});
+
 test('the login lockout cannot be bypassed with a forged X-Forwarded-For', async () => {
   // What the proxy sends: the caller's own header, then the peer it actually saw.
   // Forging the first entry used to give every attempt its own counter.
