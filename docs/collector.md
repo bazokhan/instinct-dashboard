@@ -29,7 +29,7 @@ is only ever text on the page.
 
 ## Rules the server enforces
 
-- The same agent token the rest of the push channel uses. No token, no write.
+- An agent token with the `push` scope, the same kind the rest of the push channel uses. No token, no write; a `commands`-only token is refused.
 - 200 events kept, newest first; older ones fall off.
 - A body over the server's size limit is rejected with 413, bad JSON with 400,
   a missing `agent` or `line` with 422.

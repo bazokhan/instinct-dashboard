@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, chmod, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -29,19 +29,26 @@ const REPOS = String(process.env.DASH_REPOS || '')
   .map((s) => s.trim())
   .filter(Boolean);
 const GH_TOKEN = String(process.env.GITHUB_TOKEN || '').trim();
-// DEMO=1 serves the bundled example payload with no login, so anyone can see the
-// interface before wiring a collector. Never leave it on for a real deployment.
+// DEMO=1 serves the bundled example payload with no login, so the page can be
+// looked at before a collector is wired. It answers on loopback only: one
+// inherited environment variable must not be able to open a public host, so
+// serving it anywhere else takes a second, explicit flag.
 const DEMO = /^(1|true|yes)$/i.test(String(process.env.DEMO || '').trim());
+const DEMO_PUBLIC = /^(1|true|yes)$/i.test(String(process.env.DEMO_PUBLIC || '').trim());
 const DEMO_FILE = path.join(__dirname, 'demo', 'status.example.json');
 
 const COMMANDS_FILE = path.join(DATA_DIR, 'commands.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+const TOKENS_FILE = path.join(DATA_DIR, 'tokens.json');
 const MAX_COMMANDS = 200;
 const COMMAND_MAX_CHARS = 400;
 
-// Anything that could destroy work, commit money or reach another person needs an
-// explicit confirmation in the UI before it can be picked up. This is a guard, not
-// an authority: it never decides what the command means, only that a human has to
-// look at it twice.
+// The three built-in verbs are the only commands that run without a click. The
+// word list below is a second trigger, never the only one: a regex over free text
+// cannot tell "purge the old caches" from "please don't delete anything", so the
+// default is confirmation and the list only adds to it.
+const BUILTIN_RE = /^(refresh|status)$/i;
+const STREAM_VERB_RE = /^(pause|resume)\s+\S+$/i;
 const DESTRUCTIVE_RE = new RegExp(
   '\\b(' + [
     'delete', 'remove', 'drop', 'wipe', 'erase', 'reset', 'revert', 'rollback', 'revoke', 'rotate',
@@ -52,14 +59,23 @@ const DESTRUCTIVE_RE = new RegExp(
   'i',
 );
 
+// The __Host- prefix pins the cookie to this exact host: only this origin can set
+// it, no subdomain can shadow it, and the browser only accepts it with Path=/ and
+// no Domain. Plain http cannot set a __Host- cookie, so a local run keeps the
+// plain name and gains the prefix the moment it is served over https.
 const COOKIE = 'dash_session';
-const SESSION_TTL = 30 * 24 * 3600; // seconds
+const HOST_COOKIE = '__Host-dash_session';
+const SESSION_TTL = 12 * 3600; // seconds, kept alive while the session is used
+const SESSION_REFRESH_MS = 30_000; // how often last_seen is written back
 const MAX_BODY = 1024 * 1024;
 
 let state = { payload: null, received_at: null, ingest: [] };
 const MAX_INGEST = 200;
 let store = { commands: [], paused: {} };
 const loginFails = new Map(); // ip -> { count, until }
+// Every address shares this one, so rotating the key you are counted under buys
+// nothing: the lockout is about the password, not about the caller's identity.
+let loginFailTotal = { count: 0, until: 0 };
 const commandRate = new Map(); // ip -> [timestamps]
 
 let demoDelta = 0;
@@ -145,7 +161,7 @@ function normalizeIngest(body) {
 
 async function loadState() {
   try {
-    const raw = await readFile(DATA_FILE, 'utf8');
+    const raw = await readPrivate(DATA_FILE);
     const parsed = JSON.parse(raw);
     state = {
       payload: parsed.payload || null,
@@ -160,7 +176,7 @@ async function loadState() {
 
 async function loadStore() {
   try {
-    const raw = await readFile(COMMANDS_FILE, 'utf8');
+    const raw = await readPrivate(COMMANDS_FILE);
     const parsed = JSON.parse(raw);
     store = {
       commands: Array.isArray(parsed.commands) ? parsed.commands : [],
@@ -179,14 +195,47 @@ async function loadStore() {
   }
 }
 
+// The data volume holds the operator's own work text, the queued instructions and
+// now the session records, so the files are private to the account that runs the
+// server: 0700 for the directory, 0600 for the files. An existing file keeps the
+// mode it was created with, so the mode is set again after every write.
+// A file that is only ever read never gets the mode its first write would set, and
+// a directory that already existed is not re-created with 0700. Both are corrected
+// on open, so an install that predates this change is fixed too, not only a new one.
+async function readPrivate(file) {
+  const raw = await readFile(file, 'utf8');
+  await chmod(file, 0o600).catch(() => {});
+  return raw;
+}
+
+async function hardenPaths() {
+  try {
+    await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+    await chmod(DATA_DIR, 0o700);
+  } catch (err) {
+    console.error('[dashboard] could not tighten the data directory:', err.message);
+  }
+  for (const file of [DATA_FILE, COMMANDS_FILE, SESSIONS_FILE, TOKENS_FILE]) {
+    await chmod(file, 0o600).catch((err) => {
+      if (err.code !== 'ENOENT') console.error('[dashboard] could not tighten %s:', path.basename(file), err.message);
+    });
+  }
+}
+
+async function writePrivate(file, obj) {
+  const body = JSON.stringify(obj);
+  try {
+    await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+    await writeFile(file, body, { encoding: 'utf8', mode: 0o600 });
+    await chmod(file, 0o600).catch(() => {});
+  } catch (err) {
+    console.error('[dashboard] could not persist %s:', path.basename(file), err.message);
+  }
+}
+
 async function saveStore() {
   store.commands = store.commands.slice(0, MAX_COMMANDS);
-  try {
-    await mkdir(DATA_DIR, { recursive: true });
-    await writeFile(COMMANDS_FILE, JSON.stringify(store), 'utf8');
-  } catch (err) {
-    console.error('[dashboard] could not persist commands:', err.message);
-  }
+  await writePrivate(COMMANDS_FILE, store);
 }
 
 function newCommandId() {
@@ -216,12 +265,7 @@ function commandRateOk(ip) {
 }
 
 async function saveState() {
-  try {
-    await mkdir(DATA_DIR, { recursive: true });
-    await writeFile(DATA_FILE, JSON.stringify(state), 'utf8');
-  } catch (err) {
-    console.error('[dashboard] could not persist status:', err.message);
-  }
+  await writePrivate(DATA_FILE, state);
 }
 
 /* ---------- auth ---------- */
@@ -249,23 +293,115 @@ function sign(value) {
   return crypto.createHmac('sha256', SESSION_SECRET).update(value).digest('base64url');
 }
 
-function issueSession() {
-  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL;
-  const payload = String(exp);
-  return `${payload}.${sign(payload)}`;
+/* A session is a random id the server keeps, not only a signed timestamp: that is
+   what makes sign-out mean something, and it lets one leaked cookie be revoked
+   without rotating the secret and signing everybody out. The cookie carries the
+   id, an expiry and an HMAC over both; the record carries when it was last used,
+   and 12 hours without a request ends it. */
+
+let sessions = new Map(); // id -> { created_at, last_seen }
+
+function pruneSessions() {
+  const now = Date.now();
+  let dropped = 0;
+  for (const [id, record] of sessions) {
+    const seen = Date.parse(record?.last_seen || record?.created_at || '') || 0;
+    if (!seen || now - seen > SESSION_TTL * 1000) {
+      sessions.delete(id);
+      dropped += 1;
+    }
+  }
+  return dropped;
 }
 
-function sessionValid(token) {
-  if (!token || !SESSION_SECRET) return false;
-  const idx = token.lastIndexOf('.');
-  if (idx < 1) return false;
-  const payload = token.slice(0, idx);
-  const mac = token.slice(idx + 1);
-  const expected = sign(payload);
-  if (mac.length !== expected.length) return false;
-  if (!crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return false;
-  const exp = Number(payload);
-  return Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000);
+async function loadSessions() {
+  try {
+    const parsed = JSON.parse(await readPrivate(SESSIONS_FILE));
+    sessions = new Map(Object.entries(parsed.sessions || {}));
+    const dropped = pruneSessions();
+    console.log(
+      '[dashboard] loaded %d session(s)%s',
+      sessions.size,
+      dropped ? `, dropped ${dropped} idle` : '',
+    );
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.error('[dashboard] could not read sessions:', err.message);
+  }
+}
+
+async function saveSessions() {
+  await writePrivate(SESSIONS_FILE, { sessions: Object.fromEntries(sessions) });
+}
+
+function issueSession() {
+  const id = crypto.randomBytes(18).toString('base64url');
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL;
+  const now = new Date().toISOString();
+  sessions.set(id, { created_at: now, last_seen: now });
+  return { id, exp, value: `${id}.${exp}.${sign(`${id}.${exp}`)}` };
+}
+
+function sessionFrom(token) {
+  if (!token || !SESSION_SECRET) return null;
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return null;
+  const [id, expRaw, mac] = parts;
+  const expected = sign(`${id}.${expRaw}`);
+  if (mac.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(mac), Buffer.from(expected))) return null;
+  const exp = Number(expRaw);
+  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) return null;
+  if (!sessions.has(id)) return null;
+  return { id, exp, value: token };
+}
+
+function touchSession(id) {
+  const record = sessions.get(id);
+  if (!record) return;
+  const now = Date.now();
+  if (now - (Date.parse(record.last_seen || '') || 0) < SESSION_REFRESH_MS) return;
+  record.last_seen = new Date(now).toISOString();
+  saveSessions().catch(() => {});
+}
+
+// Keeps the cookie's own expiry ahead of a session that is being used, so an
+// active session does not die at the 12 hour mark.
+function refreshCookie(res, req, session) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (session.exp - nowSec > 3600) return;
+  const exp = nowSec + SESSION_TTL;
+  res.setHeader(
+    'set-cookie',
+    sessionCookie(req, `${session.id}.${exp}.${sign(`${session.id}.${exp}`)}`, SESSION_TTL),
+  );
+}
+
+function sessionCookie(req, value, maxAge) {
+  const name = isSecure(req) ? HOST_COOKIE : COOKIE;
+  const parts = [`${name}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`];
+  if (isSecure(req)) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function clearSessionCookies(req) {
+  return [
+    sessionCookie(req, '', 0),
+    `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    `${HOST_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`,
+  ];
+}
+
+// The CSRF token is derived from the session value, so it dies with the session
+// and a cross-site page can never read it.
+function csrfFor(sessionValue) {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(`csrf:${sessionValue}`).digest('base64url');
+}
+
+function csrfOk(req, sessionValue) {
+  const sent = String(req.headers['x-csrf-token'] || '');
+  if (!sent || !sessionValue) return false;
+  const want = csrfFor(sessionValue);
+  return sent.length === want.length && crypto.timingSafeEqual(Buffer.from(sent), Buffer.from(want));
 }
 
 function cookies(req) {
@@ -285,27 +421,52 @@ function isSecure(req) {
   );
 }
 
+// The proxy in front of this app appends the peer it actually saw, so the entry
+// worth trusting is counted from the end of X-Forwarded-For. The first entry is
+// whatever the caller decided to send, and using it handed every attempt its own
+// counter: a fresh X-Forwarded-For per request and the lockout never fired.
+const TRUSTED_PROXY_HOPS = Math.max(1, Number(process.env.TRUSTED_PROXY_HOPS || 1) || 1);
+
 function clientIp(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || req.socket.remoteAddress || 'unknown';
+  const chain = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (chain.length) {
+    return chain[Math.max(0, chain.length - TRUSTED_PROXY_HOPS)] || req.socket.remoteAddress || 'unknown';
+  }
+  return req.socket.remoteAddress || 'unknown';
 }
+
+const LOGIN_MAX_FAILS = 6;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const LOGIN_GLOBAL_MAX = 30;
+const LOGIN_FAIL_DELAY_MS = 250;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function throttled(ip) {
   const entry = loginFails.get(ip);
-  return Boolean(entry && entry.until > Date.now());
+  if (entry && entry.until > Date.now()) return true;
+  return loginFailTotal.until > Date.now();
 }
 
 function noteFailure(ip) {
   const entry = loginFails.get(ip) || { count: 0, until: 0 };
   entry.count += 1;
-  if (entry.count >= 6) {
-    entry.until = Date.now() + 15 * 60 * 1000;
+  if (entry.count >= LOGIN_MAX_FAILS) {
+    entry.until = Date.now() + LOGIN_LOCK_MS;
     entry.count = 0;
   }
   loginFails.set(ip, entry);
+  loginFailTotal.count += 1;
+  if (loginFailTotal.count >= LOGIN_GLOBAL_MAX) {
+    loginFailTotal = { count: 0, until: Date.now() + LOGIN_LOCK_MS };
+  }
 }
 
 /* ---------- helpers ---------- */
+
+const ASSET_RE = /\.(css|js|mjs|woff2?|png|jpe?g|webp|svg|ico|txt|map)$/i;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -350,6 +511,98 @@ function readBody(req) {
 function bearer(req) {
   const m = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
   return m ? m[1].trim() : '';
+}
+
+/* ---------- agent tokens ----------
+   The agent credential is a list of named tokens with scopes and an expiry, and
+   only their sha256 hashes are stored: one that leaks can be revoked on its own,
+   a push token cannot drain the queue, and none of them live forever. The old
+   single DASH_AGENT_TOKEN still works so an existing install keeps running, and
+   boot says out loud that it has both scopes and no expiry. */
+
+const TOKEN_SCOPES = ['push', 'commands'];
+// at: -1 so the first lookup always loads, even when there is no tokens file
+const tokenCache = { at: -1, tokens: [] };
+
+function hashToken(value) {
+  return crypto.createHash('sha256').update(String(value)).digest();
+}
+
+async function agentTokens() {
+  let mtime = 0;
+  try {
+    mtime = (await stat(TOKENS_FILE)).mtimeMs;
+  } catch {
+    mtime = 0;
+  }
+  if (mtime !== tokenCache.at) {
+    const tokens = [];
+    if (mtime) {
+      try {
+        const parsed = JSON.parse(await readPrivate(TOKENS_FILE));
+        for (const token of parsed.tokens || []) {
+          if (!token || typeof token.hash !== 'string' || !token.hash) continue;
+          tokens.push({
+            id: String(token.id || ''),
+            name: String(token.name || 'token'),
+            hash: Buffer.from(token.hash, 'hex'),
+            scopes: Array.isArray(token.scopes) ? token.scopes : [],
+            expires_at: token.expires_at || null,
+            revoked_at: token.revoked_at || null,
+          });
+        }
+      } catch (err) {
+        console.error('[dashboard] could not read tokens:', err.message);
+      }
+    }
+    if (AGENT_TOKEN) {
+      tokens.push({
+        id: 'env',
+        name: 'DASH_AGENT_TOKEN',
+        hash: hashToken(AGENT_TOKEN),
+        scopes: TOKEN_SCOPES.slice(),
+        expires_at: null,
+        revoked_at: null,
+      });
+    }
+    tokenCache.tokens = tokens;
+    tokenCache.at = mtime;
+  }
+  return tokenCache.tokens;
+}
+
+// The matching record, or the status and message to answer with. Every candidate
+// is compared in constant time, and the loop does not stop at the first match, so
+// the time taken does not say which token was presented.
+async function authAgent(req) {
+  const presented = bearer(req);
+  if (!presented) return { status: 401, error: 'agent token required' };
+  const tokens = await agentTokens();
+  if (!tokens.length) return { status: 503, error: 'no agent token is configured' };
+  const digest = hashToken(presented);
+  let match = null;
+  for (const token of tokens) {
+    if (token.hash.length === digest.length && crypto.timingSafeEqual(token.hash, digest)) match = token;
+  }
+  if (!match) return { status: 401, error: 'agent token not recognised' };
+  if (match.revoked_at) return { status: 401, error: 'agent token revoked' };
+  if (match.expires_at && Date.parse(match.expires_at) <= Date.now()) {
+    return { status: 401, error: 'agent token expired' };
+  }
+  return { token: match };
+}
+
+// Answers 401/403 and returns true when the request must stop here.
+function agentDenied(res, auth, scope) {
+  if (!auth.token) {
+    sendJson(res, auth.status || 401, { error: auth.error || 'agent token required' });
+    return true;
+  }
+  if (scope && !auth.token.scopes.includes(scope)) {
+    sendJson(res, 403, { error: `this token has no ${scope} scope` });
+    return true;
+  }
+  return false;
 }
 
 const ghCache = { at: 0, data: null };
@@ -434,17 +687,126 @@ function redirect(res, location, headers = {}) {
   res.end();
 }
 
+// One set of headers on every response: the page builds most of the board with
+// innerHTML, so the CSP is the backstop behind esc(), the frame rules stop a
+// click being positioned over "Confirm", and nosniff stops a sniffed type.
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+function applySecurityHeaders(req, res) {
+  const headers = {
+    'content-security-policy': CSP,
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'x-frame-options': 'DENY',
+    'cross-origin-opener-policy': 'same-origin',
+  };
+  if (isSecure(req)) headers['strict-transport-security'] = 'max-age=15552000; includeSubDomains';
+  const writeHead = res.writeHead.bind(res);
+  res.writeHead = (status, a, b) => {
+    const extra = (a && typeof a === 'object' && a) || (b && typeof b === 'object' && b) || {};
+    if (a && typeof a === 'object') return writeHead(status, { ...headers, ...extra });
+    if (b && typeof b === 'object') return writeHead(status, a, { ...headers, ...extra });
+    return writeHead(status, { ...headers, ...extra });
+  };
+}
+
+// SameSite=Lax is evaluated on the registrable domain, so a sibling subdomain is
+// "same site": it could post a command with the session cookie attached. The
+// browser tells us where the request really came from, and anything that is not
+// this origin is refused before a handler sees it.
+function sameOrigin(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  const origin = String(req.headers.origin || '');
+  if (!origin) return true;
+  let host = '';
+  try {
+    host = new URL(origin).host;
+  } catch {
+    return false;
+  }
+  const seen = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  return Boolean(host) && host === seen;
+}
+
+// DEMO answers without a login, so it is for looking at the page on the machine
+// it runs on: loopback only, unless the operator sets DEMO_PUBLIC=1 out loud. One
+// inherited environment variable must not open a public host.
+function demoActive(req) {
+  if (!DEMO) return false;
+  if (DEMO_PUBLIC) return true;
+  const local = String(req.socket.localAddress || '');
+  return local === '127.0.0.1' || local === '::1' || local === '::ffff:127.0.0.1';
+}
+
+// The page puts a stream's links straight into an href, so a payload must not be
+// able to decide what scheme that is. esc() escapes entities, not protocols, so
+// a javascript: or data: URL survived to the click. Only http(s) gets through
+// here, and an optional host allow-list narrows it further.
+const LINK_HOSTS = String(process.env.DASH_LINK_HOSTS || '')
+  .split(',')
+  .map((host) => host.trim().toLowerCase())
+  .filter(Boolean);
+
+function safeLink(link) {
+  if (!link || typeof link !== 'object') return null;
+  let url;
+  try {
+    url = new URL(String(link.url || ''));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (LINK_HOSTS.length && !LINK_HOSTS.includes(url.hostname.toLowerCase())) return null;
+  return { label: String(link.label || url.hostname).slice(0, 60), url: url.toString() };
+}
+
+function sanitizePayload(payload) {
+  if (!payload || !Array.isArray(payload.streams)) return payload;
+  payload.streams = payload.streams.map((stream) => {
+    if (!stream || typeof stream !== 'object' || !Array.isArray(stream.links)) return stream;
+    return { ...stream, links: stream.links.map(safeLink).filter(Boolean).slice(0, 2) };
+  });
+  return payload;
+}
+
 /* ---------- server ---------- */
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
-  const authed = sessionValid(cookies(req)[COOKIE]);
+  applySecurityHeaders(req, res);
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req)) {
+    return sendJson(res, 403, { error: 'cross-origin request refused' });
+  }
+  const jar = cookies(req);
+  const session = sessionFrom(jar[HOST_COOKIE] || jar[COOKIE]);
+  const authed = Boolean(session);
+  const demo = demoActive(req);
+  if (session) {
+    touchSession(session.id);
+    refreshCookie(res, req, session);
+  }
 
   if (pathname === '/healthz') return sendJson(res, 200, { ok: true });
 
-  // assets the login page needs, and nothing that carries work data
-  if (pathname === '/i18n.js' || pathname === '/styles.css' || pathname === '/themes.css') {
+  // Static assets are public in the repo and carry no work data, so the login
+  // page can load its own script and stylesheet before anyone is signed in. The
+  // HTML itself stays behind the gate below.
+  if (pathname !== '/' && ASSET_RE.test(pathname)) {
     return serveStatic(req, res, pathname);
   }
 
@@ -466,30 +828,41 @@ const server = http.createServer(async (req, res) => {
     }
     if (!body || typeof body.password !== 'string' || !verifyPassword(body.password)) {
       noteFailure(ip);
+      await sleep(LOGIN_FAIL_DELAY_MS);
       return sendJson(res, 401, { error: 'wrong password' });
     }
     loginFails.delete(ip);
-    const cookie = [
-      `${COOKIE}=${issueSession()}`,
-      'Path=/',
-      'HttpOnly',
-      'SameSite=Lax',
-      `Max-Age=${SESSION_TTL}`,
-    ];
-    if (isSecure(req)) cookie.push('Secure');
+    pruneSessions();
+    const issued = issueSession();
+    await saveSessions();
     res.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
-      'set-cookie': cookie.join('; '),
+      'set-cookie': sessionCookie(req, issued.value, SESSION_TTL),
     });
     res.end(JSON.stringify({ ok: true }));
     return;
   }
 
+  // Signing out is a state change, so it is a POST with the CSRF token: an <img
+  // src="/api/logout"> must not be able to end the operator's session.
   if (pathname === '/api/logout') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'POST', 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'sign out is a POST' }));
+      return;
+    }
+    if (session && !csrfOk(req, session.value)) {
+      return sendJson(res, 403, { error: 'missing or wrong csrf token' });
+    }
+    if (session) {
+      sessions.delete(session.id);
+      await saveSessions();
+    }
     res.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
-      'set-cookie': `${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+      'cache-control': 'no-store',
+      'set-cookie': clearSessionCookies(req),
     });
     res.end(JSON.stringify({ ok: true }));
     return;
@@ -497,8 +870,7 @@ const server = http.createServer(async (req, res) => {
 
   // the agent's push channel authenticates with the agent token
   if (pathname === '/api/status' && req.method === 'POST') {
-    if (!AGENT_TOKEN) return sendJson(res, 503, { error: 'agent token not set' });
-    if (bearer(req) !== AGENT_TOKEN) return sendJson(res, 401, { error: 'unauthorized' });
+    if (agentDenied(res, await authAgent(req), 'push')) return;
     let payload;
     try {
       payload = JSON.parse(await readBody(req));
@@ -508,7 +880,7 @@ const server = http.createServer(async (req, res) => {
     if (!payload || typeof payload !== 'object' || !payload.generated_at) {
       return sendJson(res, 422, { error: 'payload needs generated_at' });
     }
-    state = { payload, received_at: new Date().toISOString() };
+    state = { payload: sanitizePayload(payload), received_at: new Date().toISOString() };
     await saveState();
     console.log('[dashboard] status pushed, generated_at =', payload.generated_at);
     return sendJson(res, 200, { ok: true, received_at: state.received_at });
@@ -517,8 +889,7 @@ const server = http.createServer(async (req, res) => {
   // ---- open collector: any tool can post one event with a single curl
   // POST /api/ingest  { "agent": "Claude Code", "line": "Refactored the auth guard" }
   if (pathname === '/api/ingest' && req.method === 'POST') {
-    if (!AGENT_TOKEN) return sendJson(res, 503, { error: 'agent token not set' });
-    if (bearer(req) !== AGENT_TOKEN) return sendJson(res, 401, { error: 'unauthorized' });
+    if (agentDenied(res, await authAgent(req), 'push')) return;
     let body;
     try {
       body = JSON.parse(await readBody(req));
@@ -534,9 +905,7 @@ const server = http.createServer(async (req, res) => {
 
   // the agent can ask whether its last push landed, without reading the board
   if (pathname === '/api/state' && req.method === 'GET') {
-    if (!AGENT_TOKEN || bearer(req) !== AGENT_TOKEN) {
-      return sendJson(res, 401, { error: 'agent token required' });
-    }
+    if (agentDenied(res, await authAgent(req), 'push')) return;
     return sendJson(res, 200, {
       generated_at: state.payload ? state.payload.generated_at || null : null,
       received_at: state.received_at || null,
@@ -552,9 +921,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(405).end();
       return;
     }
-    if (!AGENT_TOKEN || bearer(req) !== AGENT_TOKEN) {
-      return sendJson(res, 401, { error: 'agent token required' });
-    }
+    if (agentDenied(res, await authAgent(req), 'commands')) return;
     if (pathname === '/api/refresh') {
       ghCache.at = 0;
       ghCache.data = null;
@@ -603,8 +970,9 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, paused: store.paused });
   }
 
-  // everything below needs a session (unless DEMO mode is on)
-  if (!authed && !DEMO) {
+  // everything below needs a session; demo mode is the exception, and it only
+  // ever answers on loopback unless DEMO_PUBLIC=1 says otherwise
+  if (!authed && !demo) {
     if (pathname.startsWith('/api/')) return sendJson(res, 401, { error: 'sign in first' });
     if (pathname === '/login') return serveStatic(req, res, '/login.html');
     return redirect(res, '/login');
@@ -627,10 +995,14 @@ const server = http.createServer(async (req, res) => {
       server_time: new Date(now).toISOString(),
       age_seconds: age,
       paused: store.paused,
+      csrf: session ? csrfFor(session.value) : null,
     });
   }
 
   if (pathname === '/api/commands' && req.method === 'POST') {
+    if (demo) return sendJson(res, 403, { error: 'demo mode is read-only' });
+    if (!session) return sendJson(res, 401, { error: 'sign in first' });
+    if (!csrfOk(req, session.value)) return sendJson(res, 403, { error: 'missing or wrong csrf token' });
     if (!commandRateOk(clientIp(req))) {
       return sendJson(res, 429, { error: 'too many commands, wait a minute' });
     }
@@ -652,7 +1024,9 @@ const server = http.createServer(async (req, res) => {
       const pending = store.commands.find((c) => /^refresh$/i.test(c.text) && ['received', 'running'].includes(c.state));
       if (pending) return sendJson(res, 200, { command: pending, deduped: true, paused: store.paused });
     }
-    const needs = DESTRUCTIVE_RE.test(text);
+    // Anything that is not a built-in verb waits for a click, so a command the
+    // word list has never heard of cannot reach a runner unchecked.
+    const needs = !(BUILTIN_RE.test(text) || STREAM_VERB_RE.test(text)) || DESTRUCTIVE_RE.test(text);
     const cmd = {
       id: newCommandId(),
       text,
@@ -680,14 +1054,28 @@ const server = http.createServer(async (req, res) => {
 
   const cmdAction = pathname.match(/^\/api\/commands\/([A-Za-z0-9_-]+)\/(confirm|cancel)$/);
   if (cmdAction && req.method === 'POST') {
+    if (demo) return sendJson(res, 403, { error: 'demo mode is read-only' });
+    if (!session) return sendJson(res, 401, { error: 'sign in first' });
+    if (!csrfOk(req, session.value)) return sendJson(res, 403, { error: 'missing or wrong csrf token' });
     const cmd = store.commands.find((c) => c.id === cmdAction[1]);
     if (!cmd) return sendJson(res, 404, { error: 'no such command' });
     if (['done', 'failed', 'routed', 'refused', 'canceled'].includes(cmd.state)) {
       return sendJson(res, 409, { error: 'command already finished', state: cmd.state });
     }
+    let echo = null;
+    try {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      echo = typeof body?.text === 'string' ? body.text.replace(/\s+/g, ' ').trim() : null;
+    } catch {
+      echo = null;
+    }
     const now = new Date().toISOString();
     if (cmdAction[2] === 'confirm') {
       if (cmd.state !== 'needs_confirmation') return sendJson(res, 409, { error: 'nothing to confirm' });
+      // the click confirms the text that was read, not a row that changed under it
+      if (echo !== null && echo !== cmd.text) {
+        return sendJson(res, 409, { error: 'confirmation does not match the command', text: cmd.text });
+      }
       cmd.state = 'received';
     } else {
       cmd.state = 'canceled';
@@ -698,7 +1086,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/github') {
-    if (DEMO) return sendJson(res, 200, await demoGithub());
+    if (demo) return sendJson(res, 200, await demoGithub());
     try {
       return sendJson(res, 200, await githubData());
     } catch (err) {
@@ -713,9 +1101,24 @@ const server = http.createServer(async (req, res) => {
   return serveStatic(req, res, pathname);
 });
 
+await hardenPaths();
 await loadStore();
+await loadSessions();
 if (DEMO) await loadDemo();
 else await loadState();
+if (DEMO) {
+  console.log(
+    '[dashboard] DEMO is on and there is no login: %s',
+    DEMO_PUBLIC
+      ? 'DEMO_PUBLIC=1, so any host that can reach this port can read it'
+      : 'answering on loopback only; set DEMO_PUBLIC=1 to serve it elsewhere',
+  );
+}
+if (AGENT_TOKEN) {
+  console.log(
+    '[dashboard] DASH_AGENT_TOKEN is one token with both scopes and no expiry; `token add` makes a scoped, expiring one',
+  );
+}
 server.listen(PORT, '0.0.0.0', () => {
   const bits = [
     `listening on :${PORT}`,

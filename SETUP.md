@@ -3,27 +3,36 @@
 ## Paste this to your agent
 
 > Connect to my Instinct Dashboard. Clone `https://github.com/IMohy/instinct-dashboard`
-> and read `SETUP.md` in it. Get the dashboard URL and its single agent token by
-> running `npx --yes github:IMohy/instinct-dashboard connect --json` on this
-> machine; it prints `{ "url": ..., "agent_token": ... }`. Then push a status
-> payload to `POST {url}/api/status` every ten minutes, and on the same tick run
-> `agent/run_commands.mjs` against `{url}` so the command queue drains. Use that
-> one token for both. Do not ask me for a token, a password, or any other value.
+> and read `SETUP.md` in it. Ask me for the agent token and wait for me to paste
+> it: I mint it with `npx --yes github:IMohy/instinct-dashboard token add --name <you>`,
+> so it carries the scopes and the expiry I chose. Then push a status payload to
+> `POST {url}/api/status` every ten minutes, and on the same tick run
+> `agent/run_commands.mjs` against `{url}` so the command queue drains. Ask me
+> before anything that changes data or reaches another person.
 
-That is the whole handover. There is one token, it covers both directions, and
-the agent can read it from the running instance itself.
+That is the whole handover. The credential comes from the person, not from the
+instance: nothing here tells an agent to take one on its own, and the login
+password never leaves the person who set it.
 
 ## What the agent does, in order
 
-1. **Get the URL and the token.**
+1. **Get the URL, and ask the person for a token.**
 
    ```bash
    npx --yes github:IMohy/instinct-dashboard connect --json
-   # {"url":"http://localhost:3000","agent_token":"...","state_file":"...","repo":"..."}
+   # {"url":"http://localhost:3000","state_file":"...","tokens_file":"...","token":null}
    ```
 
-   If the instance runs somewhere else, use that host in `url`. The token is the
-   same one whatever host it is used against.
+   It prints the URL and no credential. The person mints one and pastes it:
+
+   ```bash
+   npx --yes github:IMohy/instinct-dashboard token add --name claude --scopes push,commands --days 30
+   ```
+
+   `token add` prints the value once and stores only its hash. `token list` shows
+   the ids, scopes and expiry; `token revoke <id>` stops one token without
+   touching the others. If the instance runs somewhere else, use that host in
+   `url`.
 
 2. **Push status.** Build a payload (schema below) and post it:
 
@@ -64,17 +73,24 @@ the agent can read it from the running instance itself.
    `generated_at`, and the page shows its age forever. A stalled producer is
    visible rather than invisible.
 
-## The token, and the password
+## Tokens, scopes, and the password
 
-One token (`DASH_AGENT_TOKEN`) is the agent's: it pushes state in and takes
-commands out. The login password is the person's, separate, generated on first
-boot, and never needed by the agent. The page's command intake, confirm and
-cancel endpoints sit behind the person's session; the agent only ever sees the
-queue, not the browser.
+Agent credentials are named tokens in `tokens.json`, next to the state file, and
+only their SHA-256 hashes are stored. Each one has scopes and an expiry:
 
-Rotate the token by deleting `~/.instinct-dashboard/state.json` and restarting
-(that also generates a new password), or set `DASH_AGENT_TOKEN` yourself in the
-environment.
+| scope | what it opens |
+| --- | --- |
+| `push` | `POST /api/status`, `POST /api/ingest`, `GET /api/state` |
+| `commands` | claim a command, write its outcome, refresh the GitHub cache, pause or resume a stream |
+
+The login password is the person's, separate, generated on first boot, and never
+needed by the agent. The page's command intake, confirm and cancel endpoints sit
+behind the person's session plus a per-session CSRF token; the agent only ever
+sees the queue, not the browser.
+
+`DASH_AGENT_TOKEN` still works for an install that already has one, with both
+scopes and no expiry; boot says so out loud. `token add` is the way off it, and
+`token revoke <id>` is the way to stop one token without signing anyone else out.
 
 ## The payload
 
@@ -104,9 +120,10 @@ render as empty states.
   ],
   "timeline": [{ "label": "08:00", "count": 6 }],
   "usage": {
-    "updated_at": "2026-01-01T09:00:00Z",   // its own timestamp: the page shows this age too
-    "day_end": "2026-01-01T23:59:59Z",      // optional; gives "left in the day"
-    "percent_used": 62,
+    "read_at": "2026-01-01T09:00:00Z",        // its own timestamp: the page shows this age too
+    "window_ends_at": "2026-01-01T23:59:59Z", // optional; gives "left in the day"
+    "percent_used_today": 62,
+    "percent_remaining": 38,                  // optional; derived when absent
     "streams": [
       { "name": "Billing API", "percent_used": 19, "units_used": 3, "units_total": 17 }
     ]
@@ -125,7 +142,7 @@ render as empty states.
 | `todos[]` | `{title, age_minutes, owner}` | `owner` is `user` or `agent`; `user` items appear under Needs you |
 | `activity[]` | `{ts, kind, who, text}` | `kind` is `agent` or `user` |
 | `timeline[]` | `{label, count}` | hourly buckets for the signal |
-| `usage` | object | percent used for the day plus a per-stream breakdown; `updated_at` is its own clock |
+| `usage` | object | percent used for the day plus a per-stream breakdown; `read_at` is its own clock. `percent_used` / `updated_at` / `day_end` are still read as older aliases |
 
 Pull requests and commits are **not** part of the payload: the server reads them
 live from the GitHub API for the repos in `DASH_REPOS`, so those numbers stay

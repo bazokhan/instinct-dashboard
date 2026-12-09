@@ -81,23 +81,24 @@ One command starts it, one sentence connects an agent to it.
 npx --yes github:IMohy/instinct-dashboard
 ```
 
-First boot generates the login password, **one** agent token and the session
-secret, stores them in `~/.instinct-dashboard/state.json` (mode 600), prints the
-password once, and prints what to paste to an agent. Open the URL it prints and
-sign in.
+First boot generates the login password and the session secret, stores them in
+`~/.instinct-dashboard/state.json` (mode 600), mints one scoped agent token for
+the first agent (shown once), and prints what to paste to an agent. Open the URL
+it prints and sign in.
 
 Then tell your agent, in your own words:
 
 > Connect to my Instinct Dashboard. Clone https://github.com/IMohy/instinct-dashboard
-> and read SETUP.md. Get the URL and the single agent token with
-> `npx --yes github:IMohy/instinct-dashboard connect --json`, then push status
-> every ten minutes and drain the command queue on the same tick. Do not ask me
-> for a token.
+> and read SETUP.md. Ask me for the agent token and wait for me to paste it, then
+> push status every ten minutes and drain the command queue on the same tick.
+> Ask me before anything that changes data or reaches another person.
 
-`connect --json` prints `{url, agent_token}`, so the agent needs nothing from you.
-The token covers both directions: pushing state in and taking commands out. The
-login password is yours alone and the agent never needs it. [`SETUP.md`](SETUP.md)
-is the whole agent-side flow, written to be acted on in one step.
+`connect --json` prints the URL and no credential: the token comes from you.
+`token add --name <agent> [--scopes push,commands] [--days 30]` mints one and
+prints it once, `token list` shows what exists, `token revoke <id>` stops one. A
+token with only `push` can post status and nothing else. The login password is
+yours alone and the agent never needs it. [`SETUP.md`](SETUP.md) is the whole
+agent-side flow.
 
 Docker, same thing with the state on a volume:
 
@@ -198,16 +199,20 @@ If `ROUTE_CMD` is unset, the command is marked failed and printed to the runner 
 
 Every route and every API needs a session, except:
 
-- `POST /api/status`, which authenticates with the agent token
-- the queue endpoints above, which authenticate with the same agent token
+- `POST /api/status`, `POST /api/ingest` and `GET /api/state`, which take an agent token with the `push` scope
+- the queue endpoints, which take a token with the `commands` scope
 - `/healthz`, which returns `{"ok":true}`
-- `/login` plus the three assets it needs (`/i18n.js`, `/styles.css`, `/themes.css`)
+- `/login` and the static assets it needs
 
-A command is never an unauthenticated write: the intake, confirm and cancel endpoints all sit behind the session, and the claim/result endpoints sit behind a separate token that the browser never sees.
+A command is never an unauthenticated write: the intake, confirm and cancel endpoints sit behind the session plus a per-session CSRF token, and a non-GET request carrying another origin is refused outright. The claim and result endpoints sit behind an agent token the browser never sees, and confirming a held command echoes its exact text back, so a row that changed under the click cannot be confirmed by accident.
 
-The session is an HMAC-signed, `HttpOnly`, `SameSite=Lax` cookie, marked `Secure` when the request arrived over HTTPS. The password is checked against a scrypt hash, never stored in the clear. Six failed attempts from one address lock that address out for 15 minutes.
+A session is a random id the server keeps in `sessions.json` (mode 600), sent as an `HttpOnly`, `SameSite=Lax` cookie, `__Host-` prefixed and `Secure` over HTTPS, with a 12 hour sliding expiry. Sign-out is a POST that deletes the record, so a copied cookie stops working. The password is checked against a scrypt hash, never stored in the clear; six failed attempts from one address lock that address out for 15 minutes.
 
-`DEMO=1` bypasses the gate entirely so the interface can be previewed without configuration. Never leave it on for a real deployment.
+Every response carries a CSP (`script-src 'self'`, `frame-ancestors 'none'`), `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, and HSTS over HTTPS. The page's scripts are files rather than inline blocks, so the CSP needs no inline exception.
+
+Agent tokens live in `tokens.json` beside the state file, stored as SHA-256 hashes with scopes and an expiry. `token add` mints one, `token list` shows them, `token revoke <id>` stops one without touching the rest.
+
+`DEMO=1` serves the example payload with no login, on loopback only. Serving it on a public host also takes `DEMO_PUBLIC=1`, and the boot log says which of the two is in force.
 
 ## Privacy: what a payload should and should not carry
 
@@ -328,13 +333,14 @@ DASH_URL=https://your-host.example DASH_AGENT_TOKEN=... node agent/push_status.m
 | var | meaning |
 | --- | --- |
 | `PORT` | listen port, default 3000 |
-| `DASH_AGENT_TOKEN` | the agent's single bearer token: `POST /api/status` and every queue endpoint; empty disables both (`DASH_PUSH_TOKEN` / `DASH_RUNNER_TOKEN` are still read for older deployments) |
+| `DASH_AGENT_TOKEN` | legacy single bearer token for both directions, with no scope and no expiry; prefer `token add`, which writes scoped tokens to `$DATA_DIR/tokens.json` (`DASH_PUSH_TOKEN` / `DASH_RUNNER_TOKEN` are still read for older deployments) |
 | `DASH_PASS_HASH` | `scrypt:N:r:p:salt_b64:hash_b64` for the login password; empty disables login |
 | `DASH_SESSION_SECRET` | HMAC key for session cookies |
 | `DASH_REPOS` | comma-separated `owner/repo` for the live GitHub panel |
 | `GITHUB_TOKEN` | optional; only needed to read private repos |
 | `DATA_DIR` | where the last payload and the queue are kept, default `./data` |
-| `DEMO` | `1` serves the example payload with no login; local preview only |
+| `DEMO` | `1` serves the example payload with no login, answering on loopback only |
+| `DEMO_PUBLIC` | `1` lets demo mode answer on any host; needs `DEMO=1` and is for a machine nobody else can reach |
 
 Generate the secrets:
 

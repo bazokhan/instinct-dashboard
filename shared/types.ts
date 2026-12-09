@@ -134,6 +134,8 @@ export interface StatusResponse {
   received_at?: string | null;
   stale?: boolean;
   paused?: Record<string, boolean>;
+  /* per-session CSRF token, handed to the page with each status read */
+  csrf?: string | null;
 }
 
 export type CommandState =

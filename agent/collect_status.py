@@ -44,9 +44,12 @@ ALLOWED_LINK_HOSTS = {
     if h.strip()
 }
 
+# A stream is waiting only when its report says so, and only in the line the page
+# shows. Testing the whole body turned prose into state: "nothing was stopped"
+# and "unblocked the deploy" both matched, and the working counter read zero.
 WAITING_RE = re.compile(
-    r"(blocked|blocker|waiting on|pending approval|needs? (his|your) (decision|ok|approval)|"
-    r"awaiting|can't proceed|cannot proceed|stopped)",
+    r"^(waiting (on|for)\b|blocked (by|on)\b|blocked:|pending approval|awaiting\b|"
+    r"needs? (his|your|their) (decision|ok|approval)|can'?t proceed|cannot proceed)",
     re.IGNORECASE,
 )
 
@@ -228,13 +231,59 @@ def stream_identity(name, rules):
 
 
 def state_for(report, last_active_min):
-    if report and WAITING_RE.search(report):
+    first_line = (report or "").strip().split("\n")[0].strip()
+    if first_line and WAITING_RE.match(first_line):
         return "waiting", "waiting for a decision"
     if last_active_min is not None and last_active_min <= 12:
         return "working", "working now"
     if last_active_min is not None and last_active_min <= 60:
         return "quiet", "quiet for %d min" % int(last_active_min)
     return "quiet", "stopped"
+
+
+def usage_from_tasks(tasks, rules):
+    """Percent of the day's budget used, from the same task rows the streams use.
+
+    tasks list --with-cost reports cost_today_pct as a fraction of the daily
+    budget, so 0.08 means 8 percent. Returns None when nothing was spent, and the
+    page then shows its empty state instead of a made-up zero.
+    """
+    total = 0.0
+    rows = []
+    for task in tasks:
+        share = float(task.get("cost_today_pct") or 0)
+        if share <= 0:
+            continue
+        total += share
+        _, label = stream_identity(task.get("name"), rules)
+        rows.append({"name": label, "percent_used": min(100, round(share * 100, 2))})
+    if not rows:
+        return None
+    rows.sort(key=lambda row: row["percent_used"], reverse=True)
+    used = min(100, round(total * 100))
+    now = datetime.now(timezone.utc)
+    day_end = now.astimezone(TZ).replace(hour=23, minute=59, second=59, microsecond=0)
+    return {
+        # the shape the page reads: what is used, what is left, when the window
+        # closes and when the number was read
+        "percent_used_today": used,
+        "percent_remaining": max(0, 100 - used),
+        "read_at": to_iso(now),
+        "window_ends_at": to_iso(day_end),
+        "streams": rows,
+    }
+
+
+def stream_summary(report, window_hours=WINDOW_HOURS):
+    """The stream's last word, as the page shows it.
+
+    A stream that ran inside the window but sent no report is a real row: it is
+    alive and it said nothing. An empty cell reads as a broken row, so it gets a
+    sentence that states exactly that instead.
+    """
+    if report:
+        return scrub(report).strip().split("\n")[0][:SUMMARY_CHARS]
+    return "active, no report in the last %dh" % window_hours
 
 
 def main():
@@ -303,7 +352,7 @@ def main():
                 "state": state,
                 "state_label": label_state,
                 "last_active": last_active or (to_iso(parse_ts(reports[0][0])) if reports else None),
-                "summary": scrub(reports[0][1]).strip().split("\n")[0][:SUMMARY_CHARS] if last_report else "",
+                "summary": stream_summary(last_report),
                 "links": safe_links(last_report),
                 "updates_window": len(reports),
             }
@@ -467,6 +516,9 @@ def main():
         "morning": morning,
         "agents": agents_block,
     }
+    usage = usage_from_tasks(tasks, rules)
+    if usage:
+        payload["usage"] = usage
 
     with open(OUT_PATH, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=1)
