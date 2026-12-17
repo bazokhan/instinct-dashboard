@@ -5,14 +5,14 @@
 # Pinned, not floating: the runtime carries the Brotli decompression fix, and a
 # build that silently picked up an older 22.x would reintroduce the hole. Node 22
 # is the same major line the app is tested on, so nothing in the app changes.
-FROM node:22.23.4-alpine AS build
+FROM node:22.24.0-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY . .
 RUN npm run build
 
-FROM node:22.23.4-alpine
+FROM node:22.24.0-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 # state lives on a volume so a redeploy does not throw the last payload away
